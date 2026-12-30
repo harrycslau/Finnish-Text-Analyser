@@ -2,14 +2,12 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { TooltipData, SynthesizedSpeech } from './types';
 import { translateWord, translateWordsBatch } from './services/geminiService';
-import { synthesizeSpeech } from './services/ttsService';
+import { isPcmMimeType, synthesizeSpeechStream } from './services/ttsService';
 import { sanitizeHtml } from './services/htmlService';
 import Tooltip from './components/Tooltip';
 import Controls from './components/Controls';
 import Spinner from './components/Spinner';
 import RichTextDisplay from './components/RichTextDisplay';
-
-const PRELOAD_AHEAD_COUNT = 2; // Preload this many sentences ahead
 
 const App: React.FC = () => {
   const [htmlContent, setHtmlContent] = useState<string>('');
@@ -25,21 +23,48 @@ const App: React.FC = () => {
   const [isBatchTranslating, setIsBatchTranslating] = useState<boolean>(false);
   const [translations, setTranslations] = useState<Map<string, string>>(new Map());
 
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const playbackRateRef = useRef<number>(1);
   const isCancelledRef = useRef(false);
   const audioCacheRef = useRef<Map<number, SynthesizedSpeech>>(new Map());
-  const preloadingRef = useRef<Set<number>>(new Set());
+
+  const stopActiveAudio = useCallback(() => {
+    isCancelledRef.current = true;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    for (const source of activeSourcesRef.current) {
+      try {
+        source.stop();
+      } catch {
+        // Ignore if source has already ended or not started
+      }
+      source.disconnect();
+    }
+    activeSourcesRef.current.clear();
+  }, []);
+
+  const getAudioContext = useCallback(async (): Promise<AudioContext> => {
+    if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+      audioCtxRef.current = new AudioContext();
+    }
+    if (audioCtxRef.current.state === 'suspended') {
+      await audioCtxRef.current.resume();
+    }
+    return audioCtxRef.current;
+  }, []);
 
   // Stop speech on component unmount
   useEffect(() => {
     return () => {
-      isCancelledRef.current = true;
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current = null;
+      stopActiveAudio();
+      if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
       }
     };
-  }, []);
+  }, [stopActiveAudio]);
   
   // Close tooltip on outside click
   useEffect(() => {
@@ -52,10 +77,11 @@ const App: React.FC = () => {
     };
   }, [tooltip]);
   
-  // Apply playback rate changes to the current audio element
+  // Apply playback rate changes to active audio nodes
   useEffect(() => {
-    if (audioRef.current) {
-        audioRef.current.playbackRate = playbackRate;
+    playbackRateRef.current = playbackRate;
+    for (const source of activeSourcesRef.current) {
+      source.playbackRate.value = playbackRate;
     }
   }, [playbackRate]);
 
@@ -139,65 +165,181 @@ const App: React.FC = () => {
     }
   }, [isTranslating, translations]);
 
-  const playAudio = useCallback((speech: SynthesizedSpeech): Promise<void> => {
-    return new Promise((resolve, reject) => {
-        if (isCancelledRef.current) {
-            return resolve();
-        }
+  const pcm16ToFloat32 = (bytes: Uint8Array): Float32Array => {
+    const sampleCount = Math.floor(bytes.length / 2);
+    const samples = new Float32Array(sampleCount);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+    for (let i = 0; i < sampleCount; i++) {
+      samples[i] = view.getInt16(i * 2, true) / 32768;
+    }
+    return samples;
+  };
 
-        const base64ToBlob = (base64: string, mimeType: string): Blob => {
-            const byteCharacters = atob(base64);
-            const byteNumbers = new Array(byteCharacters.length);
-            for (let i = 0; i < byteCharacters.length; i++) {
-                byteNumbers[i] = byteCharacters.charCodeAt(i);
-            }
-            const byteArray = new Uint8Array(byteNumbers);
-            return new Blob([byteArray], { type: mimeType });
-        };
+  const playCachedAudio = useCallback(async (
+    speech: SynthesizedSpeech,
+    label: string,
+    onPlaybackStarted?: () => void
+  ): Promise<void> => {
+    if (isCancelledRef.current) return;
 
-        try {
-            const audioBlob = base64ToBlob(speech.data, speech.mimeType);
-            const audioUrl = URL.createObjectURL(audioBlob);
-            const audio = new Audio(audioUrl);
-            audio.playbackRate = playbackRate;
-            audioRef.current = audio;
+    const ctx = await getAudioContext();
+    if (isCancelledRef.current) return;
 
-            const cleanup = () => {
-                URL.revokeObjectURL(audioUrl);
-                audioRef.current = null;
-            };
+    const decodeStart = performance.now();
+    let audioBuffer: AudioBuffer;
 
-            audio.onended = () => {
-                cleanup();
-                resolve();
-            };
-            audio.onerror = (e) => {
-                cleanup();
-                if (isCancelledRef.current) {
-                    console.log("Audio playback cancelled by user (onerror).");
-                    resolve();
-                } else {
-                    console.error("Audio playback error", e);
-                    reject(new Error("Audio playback failed"));
-                }
-            };
-            
-            audio.play().catch(e => {
-                cleanup();
-                if (isCancelledRef.current) {
-                    console.log("Audio playback cancelled by user (play promise rejected).");
-                    resolve();
-                } else {
-                    console.error("Error playing audio:", e);
-                    reject(e);
-                }
-            });
-        } catch (error) {
-            console.error("Error processing audio data:", error);
-            reject(new Error("Failed to process audio data."));
-        }
+    if (isPcmMimeType(speech.mimeType)) {
+      const sampleRate = speech.sampleRate || 24000;
+      const samples = pcm16ToFloat32(speech.data);
+      audioBuffer = ctx.createBuffer(1, samples.length, sampleRate);
+      audioBuffer.copyToChannel(samples, 0);
+    } else {
+      const copy = speech.data.slice().buffer;
+      audioBuffer = await ctx.decodeAudioData(copy);
+    }
+    const decodeMs = performance.now() - decodeStart;
+
+    if (isCancelledRef.current) return;
+
+    await new Promise<void>((resolve) => {
+      const source = ctx.createBufferSource();
+      source.buffer = audioBuffer;
+      source.playbackRate.value = playbackRateRef.current;
+      source.connect(ctx.destination);
+      activeSourcesRef.current.add(source);
+
+      source.onended = () => {
+        activeSourcesRef.current.delete(source);
+        source.disconnect();
+        resolve();
+      };
+
+      const startAt = ctx.currentTime;
+      source.start(startAt);
+      console.log(`[TTS] ${label} cached playback started | bufferDecode=${decodeMs.toFixed(1)}ms`);
+      onPlaybackStarted?.();
     });
-  }, [playbackRate]);
+  }, [getAudioContext]);
+
+  const streamAndPlaySentence = useCallback(async (
+    text: string,
+    label: string,
+    signal: AbortSignal,
+    onPlaybackStarted?: () => void
+  ): Promise<SynthesizedSpeech | null> => {
+    const ctx = await getAudioContext();
+    if (signal.aborted || isCancelledRef.current) return null;
+
+    let nextStartTime = 0;
+    let firstChunkScheduled = false;
+    let leftoverByte: number | null = null;
+    let streamFinished = false;
+    let pendingSources = 0;
+    let nonPcmBytes: Uint8Array[] = [];
+    let nonPcmTotalBytes = 0;
+    let nonPcmMimeType: string | null = null;
+    let resolvePlaybackDone: (() => void) | null = null;
+
+    const maybeResolve = () => {
+      if (streamFinished && pendingSources === 0 && resolvePlaybackDone) {
+        const done = resolvePlaybackDone;
+        resolvePlaybackDone = null;
+        done();
+      }
+    };
+
+    const playbackDonePromise = new Promise<void>((resolve) => {
+      resolvePlaybackDone = resolve;
+    });
+
+    const onAbort = () => {
+      streamFinished = true;
+      pendingSources = 0;
+      maybeResolve();
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const speech = await synthesizeSpeechStream(text, {
+        label,
+        signal,
+        onChunk: (chunk) => {
+          if (signal.aborted || isCancelledRef.current) return;
+
+          if (!isPcmMimeType(chunk.mimeType)) {
+            nonPcmMimeType = chunk.mimeType;
+            nonPcmBytes.push(chunk.data);
+            nonPcmTotalBytes += chunk.data.length;
+            return;
+          }
+
+          const scheduleStart = performance.now();
+          let chunkBytes = chunk.data;
+          if (leftoverByte !== null) {
+            const merged = new Uint8Array(chunkBytes.length + 1);
+            merged[0] = leftoverByte;
+            merged.set(chunkBytes, 1);
+            chunkBytes = merged;
+            leftoverByte = null;
+          }
+          if (chunkBytes.length % 2 === 1) {
+            leftoverByte = chunkBytes[chunkBytes.length - 1];
+            chunkBytes = chunkBytes.subarray(0, chunkBytes.length - 1);
+          }
+          if (chunkBytes.length === 0) return;
+
+          const samples = pcm16ToFloat32(chunkBytes);
+          const audioBuffer = ctx.createBuffer(1, samples.length, chunk.sampleRate);
+          audioBuffer.copyToChannel(samples, 0);
+
+          const source = ctx.createBufferSource();
+          source.buffer = audioBuffer;
+          source.playbackRate.value = playbackRateRef.current;
+          source.connect(ctx.destination);
+          activeSourcesRef.current.add(source);
+          pendingSources += 1;
+
+          source.onended = () => {
+            activeSourcesRef.current.delete(source);
+            source.disconnect();
+            pendingSources = Math.max(0, pendingSources - 1);
+            maybeResolve();
+          };
+
+          const now = ctx.currentTime;
+          const startAt = Math.max(now, nextStartTime);
+          source.start(startAt);
+          nextStartTime = startAt + audioBuffer.duration / playbackRateRef.current;
+
+          if (!firstChunkScheduled) {
+            firstChunkScheduled = true;
+            const scheduleMs = performance.now() - scheduleStart;
+            console.log(
+              `[TTS] ${label} playback started (streaming) | scheduleFirstChunk=${scheduleMs.toFixed(1)}ms`
+            );
+            onPlaybackStarted?.();
+          }
+        },
+      });
+
+      streamFinished = true;
+      if (signal.aborted || isCancelledRef.current) {
+        return null;
+      }
+
+      // Defensive fallback if the API returned a non-PCM container (e.g. audio/mp3)
+      if (nonPcmMimeType && nonPcmTotalBytes > 0) {
+        await playCachedAudio(speech, label, onPlaybackStarted);
+        return speech;
+      }
+
+      maybeResolve();
+      await playbackDonePromise;
+      return speech;
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }, [getAudioContext, playCachedAudio]);
 
   const speakSentences = useCallback(async (startIndex: number = 0) => {
     if (startIndex >= sentencesForTTS.length) {
@@ -207,42 +349,65 @@ const App: React.FC = () => {
     }
 
     isCancelledRef.current = false;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setIsSpeaking(true);
 
-    for (let i = startIndex; i < sentencesForTTS.length; i++) {
-        if (isCancelledRef.current) break;
+    // Unlock/resume AudioContext immediately from the user click gesture.
+    try {
+      await getAudioContext();
+    } catch (e) {
+      console.error("Failed to initialize AudioContext:", e);
+    }
 
+    const readAloudClickedAt = performance.now();
+    let prevEndedAt: number | null = null;
+
+    for (let i = startIndex; i < sentencesForTTS.length; i++) {
+        if (isCancelledRef.current || controller.signal.aborted) break;
+
+        const sentenceStartAt = performance.now();
         const sentenceText = sentencesForTTS[i];
         setSpeakingSentenceId(i);
 
-        // --- Start preloading next sentences ---
-        for (let j = 1; j <= PRELOAD_AHEAD_COUNT; j++) {
-            const preloadIndex = i + j;
-            if (preloadIndex < sentencesForTTS.length) {
-                const sentenceToPreload = sentencesForTTS[preloadIndex];
-                const id = preloadIndex;
-                if (!audioCacheRef.current.has(id) && !preloadingRef.current.has(id)) {
-                    preloadingRef.current.add(id);
-                    synthesizeSpeech(sentenceToPreload.replace(/\n/g, ' '))
-                        .then(audioData => {
-                            if (!isCancelledRef.current) audioCacheRef.current.set(id, audioData);
-                        })
-                        .catch(err => console.error(`Preloading failed for sentence ${id}:`, err))
-                        .finally(() => preloadingRef.current.delete(id));
+        try {
+            const cachedAudio = audioCacheRef.current.get(i);
+            const isFirstSentence = i === startIndex;
+            const sentenceLabel = `sentence #${i}`;
+            const onPlaybackStarted = () => {
+                const now = performance.now();
+                if (isFirstSentence) {
+                    console.log(
+                      `[TTS] Time to first audio (click -> play): ${(now - readAloudClickedAt).toFixed(0)}ms`
+                    );
+                } else if (prevEndedAt !== null) {
+                    console.log(
+                      `[TTS] Gap before ${sentenceLabel}: ${(now - prevEndedAt).toFixed(0)}ms (loop wait: ${(now - sentenceStartAt).toFixed(0)}ms)`
+                    );
+                }
+            };
+
+            if (cachedAudio) {
+                console.log(`[TTS] ${sentenceLabel} cache HIT`);
+                await playCachedAudio(cachedAudio, sentenceLabel, onPlaybackStarted);
+            } else {
+                console.log(`[TTS] ${sentenceLabel} cache MISS`);
+                const streamedAudio = await streamAndPlaySentence(
+                  sentenceText.replace(/\n/g, ' '),
+                  sentenceLabel,
+                  controller.signal,
+                  onPlaybackStarted
+                );
+                if (isCancelledRef.current || controller.signal.aborted) break;
+                if (streamedAudio && streamedAudio.data.length > 0) {
+                  audioCacheRef.current.set(i, streamedAudio);
                 }
             }
-        }
 
-        try {
-            let audioData = audioCacheRef.current.get(i);
-            if (!audioData) {
-                audioData = await synthesizeSpeech(sentenceText.replace(/\n/g, ' '));
-                if (isCancelledRef.current) break;
-                audioCacheRef.current.set(i, audioData);
-            }
-            if (isCancelledRef.current) break;
-            await playAudio(audioData);
+            prevEndedAt = performance.now();
         } catch (error) {
+            if (isCancelledRef.current || controller.signal.aborted) break;
             console.error("Failed to speak sentence:", error);
             const errorMessage = error instanceof Error ? error.message : "An unknown TTS error occurred.";
             alert(`Error during text-to-speech: ${errorMessage}`);
@@ -250,20 +415,17 @@ const App: React.FC = () => {
         }
     }
 
+    if (abortControllerRef.current === controller) {
+      abortControllerRef.current = null;
+    }
     setIsSpeaking(false);
     setSpeakingSentenceId(null);
-    audioRef.current = null;
-  }, [sentencesForTTS, playAudio]);
+  }, [sentencesForTTS, getAudioContext, playCachedAudio, streamAndPlaySentence]);
 
 
   const handleReadAloud = () => {
     if (isSpeaking) {
-      isCancelledRef.current = true;
-      if (audioRef.current) {
-          audioRef.current.pause();
-          audioRef.current.src = ''; 
-          audioRef.current = null;
-      }
+      stopActiveAudio();
       setIsSpeaking(false);
       setSpeakingSentenceId(null);
     } else {
@@ -276,14 +438,8 @@ const App: React.FC = () => {
   };
   
   const handleReset = () => {
-    isCancelledRef.current = true;
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.src = '';
-      audioRef.current = null;
-    }
+    stopActiveAudio();
     audioCacheRef.current.clear();
-    preloadingRef.current.clear();
     setTranslations(new Map());
     setIsAnalyzing(false);
     setSentencesForTTS([]);

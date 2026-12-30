@@ -5,6 +5,8 @@ export type TooltipData = {
 } | null;
 
 export type SynthesizedSpeech = {
-  data: string;
+  data: Uint8Array;
   mimeType: string;
+  sampleRate?: number;
+  bitsPerSample?: number;
 };
