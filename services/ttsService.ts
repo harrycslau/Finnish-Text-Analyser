@@ -1,149 +1,254 @@
 import { GoogleGenAI, Modality } from "@google/genai";
 import { SynthesizedSpeech } from "../types";
 
-// Ensure the API key is available from environment variables
-if (!process.env.API_KEY) {
-    throw new Error("API_KEY environment variable not set.");
+// Ensure the primary API key is available from environment variables
+const API_KEYS = Array.from(
+  new Set(
+    [process.env.API_KEY, process.env.GEMINI_FALLBACK_API_KEY]
+      .map((k) => k?.trim())
+      .filter((k): k is string => Boolean(k))
+  )
+);
+
+if (API_KEYS.length === 0) {
+  throw new Error("API_KEY environment variable not set.");
 }
 
-const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+// Gemini TTS features require the v1beta API version.
+const clients = API_KEYS.map(
+  (apiKey) =>
+    new GoogleGenAI({
+      apiKey,
+      httpOptions: { apiVersion: "v1beta" },
+    })
+);
 
-// --- WAV Conversion Helpers ---
+const KEY_FALLBACK_STATUS_CODES = new Set([401, 403, 429, 500, 503, 504]);
+
+const getErrorStatus = (error: unknown): number | undefined => {
+  if (error && typeof error === "object") {
+    const err = error as { status?: unknown; code?: unknown; message?: unknown };
+    if (typeof err.status === "number") return err.status;
+    if (typeof err.code === "number") return err.code;
+    if (typeof err.message === "string") {
+      const match = /"code"\s*:\s*(\d{3})/.exec(err.message);
+      if (match) return parseInt(match[1], 10);
+    }
+  }
+  return undefined;
+};
+
+export const TTS_MODEL =
+  process.env.GEMINI_TTS_MODEL?.trim() || "gemini-3.8-flash-lite-tts";
+
+export type TtsStreamChunk = {
+  data: Uint8Array;
+  mimeType: string;
+  sampleRate: number;
+  bitsPerSample: number;
+};
+
+export type SynthesizeStreamOptions = {
+  label?: string;
+  signal?: AbortSignal;
+  onChunk?: (chunk: TtsStreamChunk) => void;
+};
 
 /**
  * Decodes a base64 string into a Uint8Array.
  */
 const base64ToUint8Array = (base64: string): Uint8Array => {
-    const binaryString = atob(base64);
-    const len = binaryString.length;
-    const bytes = new Uint8Array(len);
-    for (let i = 0; i < len; i++) {
-        bytes[i] = binaryString.charCodeAt(i);
-    }
-    return bytes;
+  const binaryString = atob(base64);
+  const len = binaryString.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  return bytes;
 };
 
 /**
- * Encodes a Uint8Array into a base64 string.
+ * Checks whether a MIME type represents raw Linear PCM audio (e.g., "audio/L16" or "audio/l16").
  */
-const uint8ArrayToBase64 = (bytes: Uint8Array): string => {
-    let binary = '';
-    const len = bytes.byteLength;
-    for (let i = 0; i < len; i++) {
-        binary += String.fromCharCode(bytes[i]);
-    }
-    return btoa(binary);
+export const isPcmMimeType = (mimeType: string): boolean => {
+  return mimeType.toLowerCase().startsWith("audio/l");
 };
 
 /**
  * Parses audio parameters from a raw audio MIME type string.
- * e.g., "audio/L16;rate=24000"
+ * e.g., "audio/L16;codec=pcm;rate=24000" or "audio/l16; rate=24000; channels=1"
  */
-const parseAudioMimeType = (mimeType: string): { bitsPerSample: number; rate: number } => {
-    // Defaults from Gemini documentation/examples
-    let bitsPerSample = 16;
-    let rate = 24000;
+export const parseAudioMimeType = (
+  mimeType: string
+): { bitsPerSample: number; rate: number } => {
+  let bitsPerSample = 16;
+  let rate = 24000;
 
-    const rateMatch = /rate=(\d+)/.exec(mimeType);
-    if (rateMatch) {
-        rate = parseInt(rateMatch[1], 10);
-    }
+  const rateMatch = /rate=(\d+)/i.exec(mimeType);
+  if (rateMatch) {
+    rate = parseInt(rateMatch[1], 10);
+  }
 
-    const bitsMatch = /audio\/L(\d+)/.exec(mimeType);
-    if (bitsMatch) {
-        bitsPerSample = parseInt(bitsMatch[1], 10);
-    }
+  const bitsMatch = /audio\/l(\d+)/i.exec(mimeType);
+  if (bitsMatch) {
+    bitsPerSample = parseInt(bitsMatch[1], 10);
+  }
 
-    return { bitsPerSample, rate };
+  return { bitsPerSample, rate };
+};
+
+const concatUint8Arrays = (chunks: Uint8Array[], totalLength: number): Uint8Array => {
+  const merged = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return merged;
 };
 
 /**
- * Creates a WAV file buffer from raw PCM data by prepending a WAV header.
+ * Streams TTS audio from Gemini using generateContentStream.
+ * Calls `onChunk` immediately as each audio chunk arrives for low-latency playback,
+ * and resolves with the full concatenated audio once the stream finishes.
  */
-const createWavFile = (pcmData: Uint8Array, sampleRate: number, bitsPerSample: number): Uint8Array => {
-    const numChannels = 1;
-    const bytesPerSample = bitsPerSample / 8;
-    const blockAlign = numChannels * bytesPerSample;
-    const byteRate = sampleRate * blockAlign;
-    const dataSize = pcmData.length;
-    const chunkSize = 36 + dataSize;
-    const buffer = new ArrayBuffer(44 + dataSize);
-    const view = new DataView(buffer);
-
-    const writeString = (offset: number, str: string) => {
-        for (let i = 0; i < str.length; i++) {
-            view.setUint8(offset + i, str.charCodeAt(i));
-        }
-    };
-
-    // RIFF chunk descriptor
-    writeString(0, 'RIFF');
-    view.setUint32(4, chunkSize, true); // true for little-endian
-    writeString(8, 'WAVE');
-
-    // "fmt " sub-chunk
-    writeString(12, 'fmt ');
-    view.setUint32(16, 16, true); // Subchunk1Size for PCM
-    view.setUint16(20, 1, true); // AudioFormat 1 for PCM
-    view.setUint16(22, numChannels, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, byteRate, true);
-    view.setUint16(32, blockAlign, true);
-    view.setUint16(34, bitsPerSample, true);
-
-    // "data" sub-chunk
-    writeString(36, 'data');
-    view.setUint32(40, dataSize, true);
-
-    // Write PCM data after the header
-    const dataBytes = new Uint8Array(buffer, 44);
-    dataBytes.set(pcmData);
-
-    return new Uint8Array(buffer);
-};
-
-
-export const synthesizeSpeech = async (
-  text: string
+export const synthesizeSpeechStream = async (
+  text: string,
+  options: SynthesizeStreamOptions = {}
 ): Promise<SynthesizedSpeech> => {
-  try {
-    const response = await ai.models.generateContent({
-        model: "gemini-2.5-flash-preview-tts",
+  const { label = "tts", signal, onChunk } = options;
+  const startTime = performance.now();
+  let ttfbMs: number | null = null;
+  let decodeMs = 0;
+  let chunkCount = 0;
+  let totalBytes = 0;
+  let resolvedMimeType = "audio/L16;rate=24000";
+  let sampleRate = 24000;
+  let bitsPerSample = 16;
+  const chunks: Uint8Array[] = [];
+
+  let lastError: unknown;
+
+  for (let keyIdx = 0; keyIdx < clients.length; keyIdx++) {
+    const client = clients[keyIdx];
+    const hasNextKey = keyIdx < clients.length - 1;
+    const keyLabel = `key ${keyIdx + 1}/${clients.length}`;
+
+    try {
+      const responseStream = await client.models.generateContentStream({
+        model: TTS_MODEL,
         contents: text,
         config: {
-            responseModalities: [Modality.AUDIO],
+          responseModalities: [Modality.AUDIO],
         },
-    });
+      });
 
-    // Safely access response parts to prevent crashes on empty/invalid responses.
-    for (const part of response.candidates?.[0]?.content?.parts || []) {
-      if (part.inlineData && part.inlineData.mimeType.startsWith('audio/')) {
-        const { data, mimeType } = part.inlineData;
+      for await (const response of responseStream) {
+        if (signal?.aborted) {
+          const elapsed = performance.now() - startTime;
+          console.log(`[TTS] ${label} stream aborted after ${elapsed.toFixed(0)}ms (${chunkCount} chunks)`);
+          break;
+        }
 
-        // Gemini TTS can return raw PCM audio (e.g., audio/L16;rate=24000).
-        // Browsers can't play this directly. We need to wrap it in a WAV container.
-        if (mimeType.startsWith('audio/L')) {
-            const { bitsPerSample, rate } = parseAudioMimeType(mimeType);
-            const pcmData = base64ToUint8Array(data);
-            const wavData = createWavFile(pcmData, rate, bitsPerSample);
-            const wavBase64 = uint8ArrayToBase64(wavData);
+        const parts = response.candidates?.[0]?.content?.parts || [];
+        for (const part of parts) {
+          if (part.inlineData && part.inlineData.mimeType?.startsWith("audio/")) {
+            const { data, mimeType } = part.inlineData;
+            if (!data) continue;
 
-            return {
-                data: wavBase64,
-                mimeType: 'audio/wav',
-            };
-        } else {
-            // If it's already in a standard format (e.g., mp3, ogg), pass it through.
-            return { data, mimeType };
+            if (chunkCount === 0) {
+              ttfbMs = performance.now() - startTime;
+              resolvedMimeType = mimeType;
+              if (isPcmMimeType(mimeType)) {
+                const parsed = parseAudioMimeType(mimeType);
+                sampleRate = parsed.rate;
+                bitsPerSample = parsed.bitsPerSample;
+              }
+            }
+
+            const decodeStart = performance.now();
+            const bytes = base64ToUint8Array(data);
+            decodeMs += performance.now() - decodeStart;
+
+            chunks.push(bytes);
+            totalBytes += bytes.length;
+            chunkCount += 1;
+
+            if (chunkCount === 1 && ttfbMs !== null) {
+              console.log(
+                `[TTS] ${label} first chunk (${TTS_MODEL}, ${keyLabel}) | ` +
+                  `ttfb=${ttfbMs.toFixed(0)}ms, firstChunk=${(bytes.length / 1024).toFixed(1)} KB, mime=${mimeType}`
+              );
+            }
+
+            onChunk?.({
+              data: bytes,
+              mimeType,
+              sampleRate,
+              bitsPerSample,
+            });
+          }
         }
       }
-    }
-    
-    throw new Error("No audio content found in Gemini TTS response.");
 
-  } catch (error) {
-    console.error("Error synthesizing speech with Gemini:", error);
-    const message = error instanceof Error ? error.message : "An unknown error occurred";
-    throw new Error(`Gemini TTS failed: ${message}`);
+      if (signal?.aborted) {
+        return {
+          data: concatUint8Arrays(chunks, totalBytes),
+          mimeType: resolvedMimeType,
+          sampleRate,
+          bitsPerSample,
+        };
+      }
+
+      if (totalBytes === 0) {
+        throw new Error("No audio content found in Gemini TTS stream response.");
+      }
+
+      const totalMs = performance.now() - startTime;
+      const isPcm = isPcmMimeType(resolvedMimeType);
+      const byteRate = sampleRate * (bitsPerSample / 8);
+      const audioDurationSec = isPcm && byteRate > 0 ? totalBytes / byteRate : null;
+
+      console.log(
+        `[TTS] ${label} stream done (${TTS_MODEL}, ${keyLabel}, ${text.length} chars) | ` +
+          `ttfb=${ttfbMs !== null ? ttfbMs.toFixed(0) : "?"}ms, decode=${decodeMs.toFixed(1)}ms, total=${totalMs.toFixed(0)}ms | ` +
+          `chunks=${chunkCount}, ` +
+          (audioDurationSec !== null ? `audio=${audioDurationSec.toFixed(2)}s ` : "") +
+          `(${(totalBytes / 1024).toFixed(1)} KB, ${resolvedMimeType})`
+      );
+
+      return {
+        data: concatUint8Arrays(chunks, totalBytes),
+        mimeType: resolvedMimeType,
+        sampleRate,
+        bitsPerSample,
+      };
+    } catch (error) {
+      lastError = error;
+      const status = getErrorStatus(error);
+      const canFallbackKey =
+        !signal?.aborted &&
+        chunkCount === 0 &&
+        hasNextKey &&
+        status !== undefined &&
+        KEY_FALLBACK_STATUS_CODES.has(status);
+
+      if (canFallbackKey) {
+        console.warn(
+          `[TTS] ${label}: ${TTS_MODEL} returned ${status} on ${keyLabel}; switching to key ${keyIdx + 2}/${clients.length}.`
+        );
+        continue;
+      }
+
+      const totalMs = performance.now() - startTime;
+      console.error(`[TTS] ${label} failed after ${totalMs.toFixed(0)}ms (${keyLabel}):`, error);
+      const message = error instanceof Error ? error.message : "An unknown error occurred";
+      throw new Error(`Gemini TTS failed: ${message}`);
+    }
   }
+
+  const totalMs = performance.now() - startTime;
+  console.error(`[TTS] ${label} failed on all API keys after ${totalMs.toFixed(0)}ms:`, lastError);
+  const message = lastError instanceof Error ? lastError.message : "An unknown error occurred";
+  throw new Error(`Gemini TTS failed: ${message}`);
 };
