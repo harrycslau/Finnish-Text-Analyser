@@ -23,6 +23,9 @@ const App: React.FC = () => {
   const [isBatchTranslating, setIsBatchTranslating] = useState<boolean>(false);
   const [translations, setTranslations] = useState<Map<string, string>>(new Map());
 
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioCleanupRef = useRef<(() => void) | null>(null);
+  const requestSpeedHandoffRef = useRef<(() => void) | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -32,8 +35,18 @@ const App: React.FC = () => {
 
   const stopActiveAudio = useCallback(() => {
     isCancelledRef.current = true;
+    requestSpeedHandoffRef.current = null;
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.src = '';
+      audioRef.current = null;
+    }
+    if (audioCleanupRef.current) {
+      audioCleanupRef.current();
+      audioCleanupRef.current = null;
+    }
     for (const source of activeSourcesRef.current) {
       try {
         source.stop();
@@ -77,11 +90,14 @@ const App: React.FC = () => {
     };
   }, [tooltip]);
   
-  // Apply playback rate changes to active audio nodes
+  // Apply playback rate changes immediately for pitch-preserved HTMLAudio playback.
+  // If Web Audio is streaming at 1.0x, trigger a seamless mid-sentence handoff to HTMLAudio.
   useEffect(() => {
     playbackRateRef.current = playbackRate;
-    for (const source of activeSourcesRef.current) {
-      source.playbackRate.value = playbackRate;
+    if (audioRef.current) {
+      audioRef.current.playbackRate = playbackRate;
+    } else if (requestSpeedHandoffRef.current && playbackRate !== 1) {
+      requestSpeedHandoffRef.current();
     }
   }, [playbackRate]);
 
@@ -175,51 +191,141 @@ const App: React.FC = () => {
     return samples;
   };
 
-  const playCachedAudio = useCallback(async (
+  const pcmToWavBlob = (
+    pcmData: Uint8Array,
+    sampleRate: number,
+    bitsPerSample: number
+  ): Blob => {
+    const numChannels = 1;
+    const bytesPerSample = bitsPerSample / 8;
+    const blockAlign = numChannels * bytesPerSample;
+    const byteRate = sampleRate * blockAlign;
+    const dataSize = pcmData.length;
+    const header = new ArrayBuffer(44);
+    const view = new DataView(header);
+
+    const writeString = (offset: number, str: string) => {
+      for (let i = 0; i < str.length; i++) {
+        view.setUint8(offset + i, str.charCodeAt(i));
+      }
+    };
+
+    writeString(0, 'RIFF');
+    view.setUint32(4, 36 + dataSize, true);
+    writeString(8, 'WAVE');
+    writeString(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, numChannels, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, byteRate, true);
+    view.setUint16(32, blockAlign, true);
+    view.setUint16(34, bitsPerSample, true);
+    writeString(36, 'data');
+    view.setUint32(40, dataSize, true);
+
+    return new Blob([header, pcmData.slice()], { type: 'audio/wav' });
+  };
+
+  /**
+   * Plays audio through HTMLAudioElement with preservesPitch = true
+   * for high-quality speed changes without pitch shifting.
+   */
+  const playWithHtmlAudio = useCallback(async (
     speech: SynthesizedSpeech,
     label: string,
-    onPlaybackStarted?: () => void
+    onPlaybackStarted?: () => void,
+    initialOffsetSec: number = 0
   ): Promise<void> => {
     if (isCancelledRef.current) return;
 
-    const ctx = await getAudioContext();
-    if (isCancelledRef.current) return;
+    const blobStart = performance.now();
+    const audioBlob = isPcmMimeType(speech.mimeType)
+      ? pcmToWavBlob(speech.data, speech.sampleRate || 24000, speech.bitsPerSample || 16)
+      : new Blob([speech.data.slice()], { type: speech.mimeType });
+    const audioUrl = URL.createObjectURL(audioBlob);
+    const blobCreateMs = performance.now() - blobStart;
 
-    const decodeStart = performance.now();
-    let audioBuffer: AudioBuffer;
-
-    if (isPcmMimeType(speech.mimeType)) {
-      const sampleRate = speech.sampleRate || 24000;
-      const samples = pcm16ToFloat32(speech.data);
-      audioBuffer = ctx.createBuffer(1, samples.length, sampleRate);
-      audioBuffer.copyToChannel(samples, 0);
-    } else {
-      const copy = speech.data.slice().buffer;
-      audioBuffer = await ctx.decodeAudioData(copy);
-    }
-    const decodeMs = performance.now() - decodeStart;
-
-    if (isCancelledRef.current) return;
-
-    await new Promise<void>((resolve) => {
-      const source = ctx.createBufferSource();
-      source.buffer = audioBuffer;
-      source.playbackRate.value = playbackRateRef.current;
-      source.connect(ctx.destination);
-      activeSourcesRef.current.add(source);
-
-      source.onended = () => {
-        activeSourcesRef.current.delete(source);
-        source.disconnect();
+    await new Promise<void>((resolve, reject) => {
+      if (isCancelledRef.current) {
+        URL.revokeObjectURL(audioUrl);
         resolve();
+        return;
+      }
+
+      const audio = new Audio(audioUrl);
+      const pitchAudio = audio as HTMLAudioElement & {
+        preservesPitch?: boolean;
+        webkitPreservesPitch?: boolean;
+        mozPreservesPitch?: boolean;
+      };
+      pitchAudio.preservesPitch = true;
+      pitchAudio.webkitPreservesPitch = true;
+      pitchAudio.mozPreservesPitch = true;
+      audio.playbackRate = playbackRateRef.current;
+      audioRef.current = audio;
+
+      if (initialOffsetSec > 0) {
+        const applyOffset = () => {
+          const maxOffset = Number.isFinite(audio.duration)
+            ? Math.max(0, audio.duration - 0.05)
+            : initialOffsetSec;
+          audio.currentTime = Math.min(initialOffsetSec, maxOffset);
+        };
+        if (audio.readyState >= 1) {
+          applyOffset();
+        } else {
+          audio.addEventListener('loadedmetadata', applyOffset, { once: true });
+        }
+      }
+
+      let settled = false;
+      const cleanup = (fromAbort = false) => {
+        if (settled) return;
+        settled = true;
+        audioCleanupRef.current = null;
+        if (audioRef.current === audio) {
+          audioRef.current = null;
+        }
+        URL.revokeObjectURL(audioUrl);
+        if (fromAbort) resolve();
       };
 
-      const startAt = ctx.currentTime;
-      source.start(startAt);
-      console.log(`[TTS] ${label} cached playback started | bufferDecode=${decodeMs.toFixed(1)}ms`);
-      onPlaybackStarted?.();
+      audioCleanupRef.current = () => cleanup(true);
+
+      audio.onended = () => {
+        cleanup();
+        resolve();
+      };
+      audio.onerror = (e) => {
+        cleanup();
+        if (isCancelledRef.current) {
+          resolve();
+        } else {
+          console.error('Audio playback error', e);
+          reject(new Error('Audio playback failed'));
+        }
+      };
+
+      const playStart = performance.now();
+      audio.play().then(() => {
+        const playStartMs = performance.now() - playStart;
+        console.log(
+          `[TTS] ${label} playback started (HTMLAudio, preservesPitch=true, rate=${audio.playbackRate.toFixed(1)}x) | ` +
+            `blobCreate=${blobCreateMs.toFixed(1)}ms, playStart=${playStartMs.toFixed(1)}ms`
+        );
+        onPlaybackStarted?.();
+      }).catch((e) => {
+        cleanup();
+        if (isCancelledRef.current) {
+          resolve();
+        } else {
+          console.error('Error playing audio:', e);
+          reject(e);
+        }
+      });
     });
-  }, [getAudioContext]);
+  }, []);
 
   const streamAndPlaySentence = useCallback(async (
     text: string,
@@ -231,29 +337,83 @@ const App: React.FC = () => {
     if (signal.aborted || isCancelledRef.current) return null;
 
     let nextStartTime = 0;
+    let streamStartCtxTime: number | null = null;
     let firstChunkScheduled = false;
     let leftoverByte: number | null = null;
     let streamFinished = false;
+    let handedOff = false;
+    let completedSpeech: SynthesizedSpeech | null = null;
     let pendingSources = 0;
     let nonPcmBytes: Uint8Array[] = [];
     let nonPcmTotalBytes = 0;
     let nonPcmMimeType: string | null = null;
     let resolvePlaybackDone: (() => void) | null = null;
+    let rejectPlaybackDone: ((err: unknown) => void) | null = null;
 
     const maybeResolve = () => {
-      if (streamFinished && pendingSources === 0 && resolvePlaybackDone) {
+      if (streamFinished && !handedOff && pendingSources === 0 && resolvePlaybackDone) {
         const done = resolvePlaybackDone;
         resolvePlaybackDone = null;
+        rejectPlaybackDone = null;
         done();
       }
     };
 
-    const playbackDonePromise = new Promise<void>((resolve) => {
+    const playbackDonePromise = new Promise<void>((resolve, reject) => {
       resolvePlaybackDone = resolve;
+      rejectPlaybackDone = reject;
     });
+
+    const triggerHandoff = () => {
+      if (handedOff || signal.aborted || isCancelledRef.current) return;
+      if (!completedSpeech || !streamFinished) {
+        console.log(
+          `[TTS] ${label} speed changed to ${playbackRateRef.current.toFixed(1)}x while streaming; will hand off cleanly when stream finishes.`
+        );
+        return;
+      }
+
+      handedOff = true;
+      requestSpeedHandoffRef.current = null;
+      const offsetSec =
+        streamStartCtxTime !== null ? Math.max(0, ctx.currentTime - streamStartCtxTime) : 0;
+
+      for (const source of activeSourcesRef.current) {
+        try {
+          source.stop();
+        } catch {
+          // Ignore if already ended
+        }
+        source.disconnect();
+      }
+      activeSourcesRef.current.clear();
+      pendingSources = 0;
+
+      console.log(
+        `[TTS] ${label} handing off to HTMLAudio at ${offsetSec.toFixed(2)}s ` +
+          `(rate=${playbackRateRef.current.toFixed(1)}x, preservesPitch=true)`
+      );
+
+      playWithHtmlAudio(completedSpeech, label, undefined, offsetSec)
+        .then(() => {
+          const done = resolvePlaybackDone;
+          resolvePlaybackDone = null;
+          rejectPlaybackDone = null;
+          done?.();
+        })
+        .catch((err) => {
+          const fail = rejectPlaybackDone;
+          resolvePlaybackDone = null;
+          rejectPlaybackDone = null;
+          fail?.(err);
+        });
+    };
+
+    requestSpeedHandoffRef.current = triggerHandoff;
 
     const onAbort = () => {
       streamFinished = true;
+      handedOff = false;
       pendingSources = 0;
       maybeResolve();
     };
@@ -264,7 +424,7 @@ const App: React.FC = () => {
         label,
         signal,
         onChunk: (chunk) => {
-          if (signal.aborted || isCancelledRef.current) return;
+          if (signal.aborted || isCancelledRef.current || handedOff) return;
 
           if (!isPcmMimeType(chunk.mimeType)) {
             nonPcmMimeType = chunk.mimeType;
@@ -294,7 +454,8 @@ const App: React.FC = () => {
 
           const source = ctx.createBufferSource();
           source.buffer = audioBuffer;
-          source.playbackRate.value = playbackRateRef.current;
+          // Streaming path always runs at 1.0x for native pitch/quality; != 1.0x hands off to HTMLAudio.
+          source.playbackRate.value = 1;
           source.connect(ctx.destination);
           activeSourcesRef.current.add(source);
           pendingSources += 1;
@@ -309,13 +470,14 @@ const App: React.FC = () => {
           const now = ctx.currentTime;
           const startAt = Math.max(now, nextStartTime);
           source.start(startAt);
-          nextStartTime = startAt + audioBuffer.duration / playbackRateRef.current;
+          nextStartTime = startAt + audioBuffer.duration;
 
           if (!firstChunkScheduled) {
             firstChunkScheduled = true;
+            streamStartCtxTime = startAt;
             const scheduleMs = performance.now() - scheduleStart;
             console.log(
-              `[TTS] ${label} playback started (streaming) | scheduleFirstChunk=${scheduleMs.toFixed(1)}ms`
+              `[TTS] ${label} playback started (WebAudio stream, rate=1.0x) | scheduleFirstChunk=${scheduleMs.toFixed(1)}ms`
             );
             onPlaybackStarted?.();
           }
@@ -323,23 +485,31 @@ const App: React.FC = () => {
       });
 
       streamFinished = true;
+      completedSpeech = speech;
       if (signal.aborted || isCancelledRef.current) {
         return null;
       }
 
       // Defensive fallback if the API returned a non-PCM container (e.g. audio/mp3)
       if (nonPcmMimeType && nonPcmTotalBytes > 0) {
-        await playCachedAudio(speech, label, onPlaybackStarted);
+        requestSpeedHandoffRef.current = null;
+        await playWithHtmlAudio(speech, label, onPlaybackStarted);
         return speech;
       }
 
-      maybeResolve();
+      // If the user changed speed while the stream was still downloading, hand off immediately.
+      if (playbackRateRef.current !== 1 && firstChunkScheduled && !handedOff) {
+        triggerHandoff();
+      } else {
+        maybeResolve();
+      }
       await playbackDonePromise;
       return speech;
     } finally {
+      requestSpeedHandoffRef.current = null;
       signal.removeEventListener('abort', onAbort);
     }
-  }, [getAudioContext, playCachedAudio]);
+  }, [getAudioContext, playWithHtmlAudio]);
 
   const speakSentences = useCallback(async (startIndex: number = 0) => {
     if (startIndex >= sentencesForTTS.length) {
@@ -390,7 +560,20 @@ const App: React.FC = () => {
 
             if (cachedAudio) {
                 console.log(`[TTS] ${sentenceLabel} cache HIT`);
-                await playCachedAudio(cachedAudio, sentenceLabel, onPlaybackStarted);
+                await playWithHtmlAudio(cachedAudio, sentenceLabel, onPlaybackStarted);
+            } else if (playbackRateRef.current !== 1) {
+                console.log(
+                  `[TTS] ${sentenceLabel} cache MISS (rate=${playbackRateRef.current.toFixed(1)}x -> buffering for pitch-preserved HTMLAudio)`
+                );
+                const bufferedAudio = await synthesizeSpeechStream(
+                  sentenceText.replace(/\n/g, ' '),
+                  { label: sentenceLabel, signal: controller.signal }
+                );
+                if (isCancelledRef.current || controller.signal.aborted) break;
+                if (bufferedAudio.data.length > 0) {
+                  audioCacheRef.current.set(i, bufferedAudio);
+                  await playWithHtmlAudio(bufferedAudio, sentenceLabel, onPlaybackStarted);
+                }
             } else {
                 console.log(`[TTS] ${sentenceLabel} cache MISS`);
                 const streamedAudio = await streamAndPlaySentence(
@@ -420,7 +603,7 @@ const App: React.FC = () => {
     }
     setIsSpeaking(false);
     setSpeakingSentenceId(null);
-  }, [sentencesForTTS, getAudioContext, playCachedAudio, streamAndPlaySentence]);
+  }, [sentencesForTTS, getAudioContext, playWithHtmlAudio, streamAndPlaySentence]);
 
 
   const handleReadAloud = () => {
